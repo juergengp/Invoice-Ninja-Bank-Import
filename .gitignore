@@ -22,3 +22,7 @@ review_*.html
 
 # your own vendor suggestions (built by make_expenses.py --learn)
 suggestions*.json
+# exports and lists for the tax advisor
+*.xlsx
+bmd_config*.json
+BMD-Export-*/
