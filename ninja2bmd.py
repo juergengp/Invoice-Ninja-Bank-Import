@@ -29,6 +29,7 @@ DEFAULT = {
     },
     "country_no": {"40": 1, "276": 2, "56": 4, "348": 16},  # Invoice Ninja country id -> BMD Land-Nr
     "debtor_first_new": 200021,
+    "invoice_class": {},  # invoice number -> tax class for the whole invoice (advisor's decision)
     "debtors": {},  # client id -> {"konto": 200001, "name": "...", "new": false, "revenue_class": optional override}
 }
 PAID_OR_SENT = ("2", "3", "4")  # sent, partial, paid; drafts (1) and cancelled (5) / reversed (6) are left out
@@ -113,7 +114,8 @@ def export(period, api):
         # split net by tax class (invoice-level tax applies to all lines)
         net = {}
         for li in inv["line_items"]:
-            k = deb.get("revenue_class") or tax_class(li.get("tax_name1") or inv.get("tax_name1"))
+            k = (cfg.get("invoice_class", {}).get(inv["number"]) or deb.get("revenue_class")
+                 or tax_class(li.get("tax_name1") or inv.get("tax_name1")))
             net[k] = net.get(k, 0) + float(li.get("line_total") or 0)
         total_net = sum(net.values()) or 1
         inv_net = float(inv["amount"]) - float(inv.get("total_taxes") or 0)
@@ -124,8 +126,10 @@ def export(period, api):
                 sys.exit(f"{inv['number']}: tax class {k} has no revenue account in bmd_config.json")
             rv = cfg["revenue"][k]
             n = round(inv_net * n / total_net, 2)  # keeps invoice discounts
-            if rv["prozent"] and not float(inv.get("total_taxes") or 0):
-                # invoiced without VAT but taxable per advisor: the VAT is contained in the amount
+            forced = inv["number"] in cfg.get("invoice_class", {}) or "revenue_class" in deb
+            if rv["prozent"] and (forced or not float(inv.get("total_taxes") or 0)):
+                # tax class set by the advisor (whole invoice taxable): the VAT is contained in the amount
+                n = round(n + float(inv.get("total_taxes") or 0) * (n / inv_net if inv_net else 0), 2)
                 tax = round(n * rv["prozent"] / (100 + rv["prozent"]), 2)
                 n = round(n - tax, 2)
             else:
