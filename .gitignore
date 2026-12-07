@@ -26,3 +26,9 @@ suggestions*.json
 *.xlsx
 bmd_config*.json
 BMD-Export-*/
+# bank statements and receipts
+*.pdf
+# scanned receipts and what was read from them
+Belege*/
+belege*.json
+belege.html
