@@ -41,7 +41,8 @@ from pathlib import Path
 from camt2ninja import api_from_env, load_env
 
 HERE = Path(__file__).resolve().parent
-DATA = HERE / "belege.json"
+DATA = HERE / "belege.json"   # --data mail_belege_data.json for invoices from Apple Mail (see mail2belege.py)
+HTML, SELNAME = HERE / "belege.html", "belege_selection.json"
 RUNS = HERE / "runs" / "belege"  # own folder: camt2ninja --runs only reads runs/*.json
 DAYS_BEFORE, DAYS_AFTER = 2, 10
 FIRST_DATE = "2023-01-01"  # older receipts are not booked in Invoice Ninja
@@ -97,6 +98,8 @@ def zip_index():
 
 
 def pdf_bytes(idx, rec, n_records_in_file):
+    if rec.get("path"):  # exported mail invoice
+        return (HERE / rec["path"]).read_bytes()
     z, member = idx[unicodedata.normalize("NFC", rec["file"])]
     with zipfile.ZipFile(z) as zf:
         data = zf.read(member)
@@ -117,6 +120,8 @@ def pdf_bytes(idx, rec, n_records_in_file):
 
 
 def attach_name(rec):
+    if rec.get("path"):
+        return rec["file"]
     m = re.sub(r"[^\w .,&+-]", "", rec.get("merchant_name") or rec.get("legal_name") or "Beleg").strip()
     return f"Beleg {rec.get('date') or 'ohne Datum'} {m[:40]}.pdf"
 
@@ -170,11 +175,11 @@ def load_receipts():
             continue
         no = re.sub(r"\W", "", r.get("invoice_no") or "")
         k = (r["date"], round(float(r["gross"]), 2))
-        same = [(n, key) for n, key in seen[k] if not n or not no or n in no or no in n]
+        same = [(n, key) for n, key, dt in seen[k] if dt == r.get("doc_type") and (not n or not no or n in no or no in n)]
         if same:
             r["status"], r["why"] = "dup", f"doppelt, siehe {same[0][1]}"
         else:
-            seen[k].append((no, r["key"]))
+            seen[k].append((no, r["key"], r.get("doc_type")))
     return recs
 
 
@@ -213,6 +218,9 @@ class Ctx:
 
 def match(ctx, recs, done):
     used = set(done.values())
+    kinds = collections.defaultdict(set)  # expense -> document types attached in this run (and "scan" for earlier runs)
+    for eid in used:
+        kinds[eid].add("scan")
     for r in sorted(recs, key=lambda r: r.get("date") or ""):
         r["cands"], r["pick"] = [], None
         if r["key"] in done:
@@ -225,21 +233,44 @@ def match(ctx, recs, done):
             r["status"], r["why"] = "none", "Datum/Betrag unleserlich"
             continue
         rd, g, mw = d(r["date"]), round(float(r["gross"]), 2), words(f"{r.get('merchant_name')} {r.get('legal_name')}")
+        no = re.sub(r"\D", "", r.get("invoice_no") or "")
+        if r.get("path") and len(no) >= 8:  # invoice number in the payment reference: that payment, whatever the amount
+            ref = [e for e in ctx.expenses if no in re.sub(r"\D", "", e.get("transaction_reference") or "")
+                   and vendor_ok(ctx, r, e) and d(e["date"]) >= rd - dt.timedelta(days=5)]
+            if ref:
+                ref.sort(key=lambda e: (e["id"] in used, e["date"]))
+                r["cands"], r["pick"] = [ctx.cand(e) for e in ref], ref[0]["id"]
+                r["status"] = "match" if abs(float(ref[0]["amount"]) - g) < 0.005 else "ambiguous"
+                r["why"] = "" if r["status"] == "match" else \
+                    f"Rechnungsnummer in Zahlung {float(ref[0]['amount']):.2f} (Sammelzahlung/Rückstand)"
+                used.add(ref[0]["id"])
+                kinds[ref[0]["id"]].add(r.get("doc_type"))
+                continue
+        before, after = r.get("window") or (DAYS_BEFORE, DAYS_AFTER)  # invoices paid by transfer/debit: weeks later
         cs = [e for e in ctx.expenses if abs(float(e["amount"]) - g) < 0.005
-              and -DAYS_BEFORE <= (d(e["date"]) - rd).days <= DAYS_AFTER]
+              and -before <= (d(e["date"]) - rd).days <= after and (not r.get("path") or vendor_ok(ctx, r, e))]
         cs.sort(key=lambda e: (e["id"] in used, -len(mw & words(ctx.vname(e))), abs((d(e["date"]) - rd).days)))
         r["cands"] = [ctx.cand(e) for e in cs]
         free = [e for e in cs if e["id"] not in used]
         if not free and mw:  # amount differs (tip, several receipts on one card payment): same vendor, up to +25 %
             near = [e for e in ctx.expenses if e["id"] not in used and mw & words(ctx.vname(e))
-                    and g <= float(e["amount"]) <= g * 1.25 and -DAYS_BEFORE <= (d(e["date"]) - rd).days <= DAYS_AFTER]
+                    and g <= float(e["amount"]) <= g * 1.25 and -before <= (d(e["date"]) - rd).days <= after]
             near.sort(key=lambda e: abs((d(e["date"]) - rd).days))
             if near:
                 r["cands"] = [ctx.cand(e) for e in near] + r["cands"]
                 r["pick"], r["status"] = near[0]["id"], "ambiguous"
+                kinds[near[0]["id"]].add(r.get("doc_type"))
                 r["why"] = f"Betrag weicht ab: Beleg {g:.2f}, Ausgabe {float(near[0]['amount']):.2f} (Trinkgeld?) – bitte prüfen"
                 used.add(near[0]["id"])
                 continue
+        # invoice + receipt of the same payment (Anthropic, PayPal + merchant invoice, scan + mail) - but not two
+        # monthly invoices of the same amount
+        again = [e for e in cs if e["id"] in used and mw & words(ctx.vname(e)) and r.get("doc_type") not in kinds[e["id"]]]
+        if not free and again:
+            kinds[again[0]["id"]].add(r.get("doc_type"))
+            r["pick"], r["status"] = again[0]["id"], "match"
+            r["why"] = "weiterer Beleg zur selben Zahlung"
+            continue
         if not free:
             r["status"], r["why"] = "none", "keine Ausgabe mit diesem Betrag" + (" (schon vergeben)" if cs else "")
             continue
@@ -249,6 +280,7 @@ def match(ctx, recs, done):
         r["pick"], r["status"] = best["id"], ("ambiguous" if tie else "match")
         r["why"] = "mehrere passende Ausgaben – bitte prüfen" if tie else ""
         used.add(best["id"])
+        kinds[best["id"]].add(r.get("doc_type"))
     # second pass for receipts without an expense
     matched = [r for r in recs if r["status"] in ("match", "ambiguous", "done")]
     for r in recs:
@@ -256,7 +288,7 @@ def match(ctx, recs, done):
             continue
         mw = words(f"{r.get('merchant_name')} {r.get('legal_name')}")
         # part of a larger payment on the same day (e.g. two Fielmann invoices paid with one receipt)
-        whole = [m for m in matched if m.get("date") == r["date"] and mw & words(f"{m.get('merchant_name')} {m.get('legal_name')}")
+        whole = [m for m in matched if m.get("date") == r["date"] and not r.get("path") and mw & words(f"{m.get('merchant_name')} {m.get('legal_name')}")
                  and float(m.get("gross") or 0) > float(r["gross"])]
         if whole:
             e = ctx.by_id.get(whole[0]["pick"])
@@ -266,6 +298,7 @@ def match(ctx, recs, done):
             r["status"], r["why"] = "skip", f"vor {FIRST_DATE[:4]} – nicht in Invoice Ninja"
         else:  # paid from another account, privately or cash: create the expense from the receipt
             r["status"], r["why"], r["new"] = "new", "nicht über das Geschäftskonto bezahlt – neue Ausgabe aus dem Beleg", new_proposal(ctx, r)
+            r["new"]["create"] = r.get("create_default", True)
 
 
 CAT_WORDS = [("Tanken", "tank tankstelle diesel eni shell omv esso aral benzin carburante"),
@@ -278,6 +311,21 @@ VAT_MODES = {  # mode -> (label, note on the expense)
     "foreign": ("Ausländische USt – nicht abzugsfähig", "ausländische USt, kein Vorsteuerabzug in AT"),
     "none": ("Keine USt", ""),
 }
+
+
+GENERIC_VENDORS = ("paypal", "klarna", "unbekannt")
+# issuer on the invoice -> word in the vendor name, e.g. {"t-mobile": "magenta"}; your own list, local only
+ALIAS_FILE = HERE / "issuer_aliases.json"
+ISSUER_ALIASES = json.loads(ALIAS_FILE.read_text()) if ALIAS_FILE.exists() else {}
+
+
+def vendor_ok(ctx, r, e):
+    """mail invoices: the expense's vendor must fit the issuer (same amount alone is not enough:
+    Apple 8.99 vs. Amazon Prime 8.99); catch-all vendors like 'PayPal (Händler unbekannt)' always fit"""
+    vn = ctx.vname(e).lower()
+    issuer = f"{r.get('merchant_name')} {r.get('legal_name')}".lower()
+    return bool(words(issuer) & words(vn)) or any(g in vn for g in GENERIC_VENDORS) or \
+        any(k in issuer and v in vn for k, v in ISSUER_ALIASES.items())
 
 
 def new_proposal(ctx, r):
@@ -324,6 +372,8 @@ def vat_proposal(ctx, r, e):
     lines = [v for v in r.get("vat") or [] if v.get("rate")]
     if not lines or not (e.get("tax_rate1") or 0) > 0:
         return None
+    if r.get("gross") is None or abs(float(e["amount"]) - float(r["gross"])) > 0.005:
+        return None  # receipt covers only part of the payment (tip, several invoices): keep the expense's VAT
     if len(lines) == 1:
         rate = float(lines[0]["rate"])
         if float(e["tax_rate1"]) == rate and not e.get("tax_name2"):
@@ -399,7 +449,7 @@ def write_review(ctx, recs, path):
                      "gross": r.get("gross"), "vat": ", ".join(f"{v['rate']:g} %" for v in r.get("vat") or [] if v.get("rate")),
                      "status": r["status"], "why": r.get("why") or "", "notes": r.get("notes") or "",
                      "cands": r.get("cands") or [], "pick": r.get("pick"), "vat_prop": vat_text(vp), "vat_on": bool(vp),
-                     "new": r.get("new"), "payment": r.get("payment")})
+                     "new": r.get("new"), "payment": r.get("payment"), "attach_default": r.get("attach_default", True)})
     vnames = {v["name"].strip().lower(): vid for vid, v in ctx.vendors.items()}
     extra = collections.defaultdict(list)
     for r in recs:
@@ -412,13 +462,14 @@ def write_review(ctx, recs, path):
             .replace("__CATS__", js(sorted(set(ctx.cats.values()) | {r["new"]["category"] for r in recs if r.get("new")},
                                            key=str.lower)))
             .replace("__CATSNEW__", js(sorted({r["new"]["category"] for r in recs if r.get("new")} - set(ctx.cats.values()))))
+            .replace("__SELNAME__", SELNAME)
             .replace("__VATMODES__", js({k: v[0] for k, v in VAT_MODES.items()})))
     path.write_text(page)
     st = collections.Counter(r["status"] for r in rows)
     print(f"{len(rows)} receipts: {st['match']} matched, {st['ambiguous']} ambiguous, {st['new']} new expenses, "
           f"{st['none']} unreadable, {st['done']} already attached, {st['dup']} duplicates, {st['skip']} skipped")
     print(f"{len(vendors)} vendor updates proposed ({sum(v['on'] for v in vendors)} ticked)")
-    print(f"-> open {path.name}, decide, click 'Auswahl speichern', move belege_selection.json here, then --apply")
+    print(f"-> open {path.name}, decide, click 'Auswahl speichern', move {SELNAME} here, then --apply")
 
 
 # ---------------------------------------------------------------- apply / rollback
@@ -570,6 +621,7 @@ def main():
     ap.add_argument("--commit", action="store_true")
     ap.add_argument("--runs", action="store_true")
     ap.add_argument("--rollback", metavar="RUN")
+    ap.add_argument("--data", help="receipt data file (default belege.json; mail_belege_data.json for mail invoices)")
     a = ap.parse_args()
     load_env()
     api = api_from_env()
@@ -582,12 +634,17 @@ def main():
         return
     if a.rollback:
         return rollback(api, a.rollback, a.commit)
+    global DATA, HTML, SELNAME
+    if a.data:
+        DATA = HERE / a.data
+        stem = Path(a.data).stem.replace("_data", "")
+        HTML, SELNAME = HERE / f"{stem}.html", f"{stem}_selection.json"
     recs = load_receipts()
     ctx = Ctx(api)
     match(ctx, recs, done_keys())
     if a.apply:
         return apply(ctx, recs, json.loads(Path(a.apply).read_text()), a.commit)
-    write_review(ctx, recs, HERE / "belege.html")
+    write_review(ctx, recs, HTML)
 
 
 PAGE = r"""<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -624,7 +681,7 @@ input[type=checkbox]{width:16px;height:16px;accent-color:var(--acc)}
 const ROWS=__ROWS__, VENDORS=__VENDORS__, VLIST=__VENDORLIST__, CATS=__CATS__, CATS_NEW=__CATSNEW__, VATM=__VATMODES__;
 const KEY='belege-review:'+ROWS.length;
 let st={};try{st=JSON.parse(localStorage.getItem(KEY)||'{}')}catch(e){}
-ROWS.forEach(r=>{const s=(st.rows||{})[r.key];r.attach=s?s.attach:['match','ambiguous'].includes(r.status);r.sel=s?s.sel:(r.pick||'');r.no=s?s.no:'';r.vat=s?s.vat:r.vat_on;if(r.new){r.create=s&&'create'in s?s.create:true;r.nv=s&&s.nv||r.new.vendor;r.nc=s&&s.nc||r.new.category;r.nvat=s&&s.nvat||r.new.vat}});
+ROWS.forEach(r=>{const s=(st.rows||{})[r.key];r.attach=s?s.attach:(r.attach_default!==false&&['match','ambiguous'].includes(r.status));r.sel=s?s.sel:(r.pick||'');r.no=s?s.no:'';r.vat=s?s.vat:r.vat_on;if(r.new){r.create=s&&'create'in s?s.create:(r.new.create!==false);r.nv=s&&s.nv||r.new.vendor;r.nc=s&&s.nc||r.new.category;r.nvat=s&&s.nvat||r.new.vat}});
 VENDORS.forEach(v=>{const s=(st.vendors||{})[v.vendor_id];if(s!==undefined)v.on=s});
 const persist=()=>{try{localStorage.setItem(KEY,JSON.stringify({rows:Object.fromEntries(ROWS.map(r=>[r.key,{attach:r.attach,sel:r.sel,no:r.no,vat:r.vat,create:r.create,nv:r.nv,nc:r.nc,nvat:r.nvat}])),vendors:Object.fromEntries(VENDORS.map(v=>[v.vendor_id,v.on]))}))}catch(e){}};
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -656,8 +713,8 @@ document.addEventListener('change',e=>{const t=e.target,r=ROWS[t.dataset.i];
 document.getElementById('flt').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;flt=b.dataset.v;[...b.parentNode.children].forEach(x=>x.classList.toggle('on',x===b));render()});
 document.getElementById('save').addEventListener('click',()=>{
  const out={created:new Date().toISOString(),rows:Object.fromEntries(ROWS.filter(r=>!['skip','dup','done'].includes(r.status)).map(r=>[r.key,r.new&&!r.no?{create:!!r.create,vendor:r.nv,category:r.nc,vat:r.nvat}:{attach:r.attach&&!!(r.sel||r.no),expense_id:r.no?'':r.sel,expense_no:r.no,vat:r.vat}])),vendors:Object.fromEntries(VENDORS.map(v=>[v.vendor_id,v.on]))};
- const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(out,null,1)],{type:'application/json'}));a.download='belege_selection.json';a.click();
- const t=document.getElementById('toast');t.textContent='belege_selection.json in Downloads gespeichert – in den Ninja-Ordner verschieben';t.style.display='block';setTimeout(()=>t.style.display='none',4000)});
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(out,null,1)],{type:'application/json'}));a.download='__SELNAME__';a.click();
+ const t=document.getElementById('toast');t.textContent='__SELNAME__ in Downloads gespeichert – in den Ninja-Ordner verschieben';t.style.display='block';setTimeout(()=>t.style.display='none',4000)});
 document.getElementById('vl').innerHTML=VLIST.map(v=>`<option value="${esc(v)}">`).join('');
 render();
 </script></body></html>"""

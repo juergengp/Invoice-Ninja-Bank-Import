@@ -36,3 +36,6 @@ Mail-Belege/
 mail_belege*
 *.numbers
 ProSaldo*/
+# your own mail accounts and issuer aliases
+mail2belege.json
+issuer_aliases*.json
