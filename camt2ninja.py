@@ -558,13 +558,22 @@ class ExpenseMapper:
             return ("link", self.links[t["ref"]])
         return ("create", r)
 
-    def _ensure(self, kind, name):
+    def _country_id(self, iso):
+        """Invoice Ninja country id for an ISO alpha-2/3 code (AT if unknown)"""
+        if not hasattr(self, "_cids"):
+            cs = self.api.req("GET", "statics")["countries"]
+            self._cids = {c["iso_3166_2"]: c["id"] for c in cs} | {c["iso_3166_3"]: c["id"] for c in cs}
+        return self._cids.get(iso, self._cids.get("AT", "40"))
+
+    def _ensure(self, kind, name, country=None):
         table, path = (self.vendors, "vendors") if kind == "vendor" else (self.cats, "expense_categories")
         key = name.strip().lower()
         if key not in table:
             body = {"name": name.strip()}
             if kind == "category":
                 body["color"] = "#2f6b4f"
+            else:  # without a country Invoice Ninja stores id 4 (Afghanistan)
+                body["country_id"] = self._country_id(country or "AT")
             table[key] = self.api.req("POST", path, body)["data"]["id"]
             (self.created_vendors if kind == "vendor" else self.created_cats).append(table[key])
             print(f"  created {kind} '{name}'")
@@ -576,7 +585,7 @@ class ExpenseMapper:
             self.api.req("POST", "bank_transactions/match", {"transactions": [{"id": tx_id, "expense_id": obj["id"]}]})
             return {"expense_id": obj["id"], "expense_linked": True}
         if kind == "create":
-            vid, cid = self._ensure("vendor", obj["vendor"]), self._ensure("category", obj["category"])
+            vid, cid = self._ensure("vendor", obj["vendor"], booking_country(t)), self._ensure("category", obj["category"])
             self.api.req("POST", "bank_transactions/match", {"transactions": [
                 {"id": tx_id, "vendor_id": vid, "ninja_category_id": cid}]})
             x = self.api.req("GET", f"bank_transactions/{tx_id}")["data"]
